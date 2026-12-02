@@ -159,7 +159,10 @@ def bench(key):
            "prompt_tok_s": round(tm.get("prompt_per_second", 0), 1),
            "gen_tok_s": round(tm.get("predicted_per_second", 0), 1),
            "wall_s": round(time.time() - t, 1)}
-    text = ((r.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    msg = (r.get("choices") or [{}])[0].get("message") or {}
+    # Gemma 4 may think first: the 200-token budget can land in reasoning_content with
+    # empty content, which judged every split mode "not sane" (V16). Count both.
+    text = (msg.get("content") or "") + " " + (msg.get("reasoning_content") or "")
     res["sane"] = len(text.split()) >= 40 and len(set(text.split())) >= 20
     log("bench", res)
     return res

@@ -29,6 +29,9 @@ on:
       wait_min:
         description: "llm=kaggle: minutes to wait for the Kaggle server to come up (it has taken over an hour from Save & Run All)"
         default: "150"
+      agent_min:
+        description: "agent time limit per task in minutes (240 = the kit default here; 90 for full dev-set sweeps on the weekly Kaggle GPU quota)"
+        default: "240"
 # Runs share one free key, so a new run waits for the one before it.
 concurrency:
   group: free-gemini-key
@@ -154,7 +157,7 @@ jobs:
               done ) &
             KA=$!
           fi
-          KIT="$RUNNER_TEMP/ple" bash tools/dev_free.sh > "$RUNNER_TEMP/devrun_full.log" 2>&1
+          AGENT_TIMEOUT_MIN="${{ inputs.agent_min }}" KIT="$RUNNER_TEMP/ple" bash tools/dev_free.sh > "$RUNNER_TEMP/devrun_full.log" 2>&1
           rc=$?
           [ -n "${KA:-}" ] && kill $KA 2>/dev/null
           df -h / /mnt | tail -2

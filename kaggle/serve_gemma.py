@@ -27,6 +27,7 @@ SPLIT_MODE = os.environ.get("SPLIT_MODE", "auto")
 IDLE_MIN = float(os.environ.get("IDLE_MIN", "75"))
 MAX_HOURS = float(os.environ.get("MAX_HOURS", "11.6"))
 PORT = 8080
+TUNNEL_TRIES = int(os.environ.get("TUNNEL_TRIES", "8"))
 WORK = "/tmp/gemma"
 T0 = time.time()
 os.makedirs(WORK, exist_ok=True)
@@ -165,23 +166,48 @@ def bench(key):
 
 
 # ---------- 4. tunnel ----------
-def start_tunnel():
+def _tunnel_once(cf, wait_s=90):
+    """One cloudflared quick tunnel. Returns (proc, url) or (None, None) after
+    logging why (URLs redacted). Quick tunnels sometimes fail to register
+    (rate limit / API hiccup): cloudflared then exits with no URL."""
+    p = subprocess.Popen([cf, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORT}"],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    found, tail = {}, []
+
+    def reader():
+        for line in p.stdout:
+            m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
+            if m and "url" not in found and "api.trycloudflare.com" not in m.group(0):
+                found["url"] = m.group(0)
+            if "url" not in found:
+                tail.append(re.sub(r"https?://\S+", "<url>", line.strip())[:200])
+                del tail[:-8]
+
+    threading.Thread(target=reader, daemon=True).start()
+    t = time.time()
+    while time.time() - t < wait_s and "url" not in found and p.poll() is None:
+        time.sleep(1)
+    if "url" in found:
+        return p, found["url"]
+    log("tunnel attempt gave no URL (rc", p.poll(), ")", " | ".join(tail[-4:]))
+    if p.poll() is None:
+        stop(p)
+    return None, None
+
+
+def start_tunnel(tries=TUNNEL_TRIES):
     cf = f"{WORK}/cloudflared"
     if not os.path.exists(cf):
         urllib.request.urlretrieve(
             "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64", cf)
         os.chmod(cf, 0o755)
-    p = subprocess.Popen([cf, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORT}"],
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    url = None
-    for line in p.stdout:
-        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
-        if m:
-            url = m.group(0)
-            break
-    threading.Thread(target=lambda: [None for _ in p.stdout], daemon=True).start()
-    log("tunnel up (url sent encrypted)")
-    return p, url
+    for i in range(tries):
+        p, url = _tunnel_once(cf)
+        if url:
+            log(f"tunnel up on try {i + 1} (url sent encrypted)")
+            return p, url
+        time.sleep(min(20 * (i + 1), 120))
+    return None, None
 
 
 def publish(info):
@@ -270,7 +296,8 @@ def main():
     srv, ctx, speed = pick_server(exe, model, key)
     tun, url = start_tunnel()
     if not url:
-        raise SystemExit("tunnel gave no URL")
+        stop(srv)
+        raise SystemExit(f"tunnel gave no URL after {TUNNEL_TRIES} tries")
     info = {"url": url, "key": key, "ctx": ctx, "model": "gemma-4-26b", "speed": speed,
             "started": int(T0), "stops_by": int(T0 + MAX_HOURS * 3600), "idle_min": IDLE_MIN}
     publish(info)
@@ -283,6 +310,9 @@ def main():
         if tun.poll() is not None:
             log("tunnel dropped, reopening")
             tun, url = start_tunnel()
+            if not url:
+                log("tunnel could not be reopened, stopping")
+                break
             info["url"] = url
             publish(info)
             last_pub = time.time()
@@ -304,7 +334,8 @@ def main():
     info["stopped"] = int(time.time())
     publish(info)
     for p in (tun, srv):
-        p.terminate()
+        if p is not None:
+            p.terminate()
 
 
 if __name__ == "__main__":
